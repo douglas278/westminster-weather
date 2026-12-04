@@ -1,7 +1,7 @@
 const LAT = 39.8367;
 const LON = -105.0372;
 const TZ = "America/Denver";
-const OBS_URL = "https://api.weather.gov/stations/KBJC/observations/latest";
+const OBS_STATIONS = ["KBJC", "KDEN"];
 const FORECAST_URL = "https://api.weather.gov/gridpoints/BOU/62,66/forecast";
 const HOURLY_URL = "https://api.weather.gov/gridpoints/BOU/62,66/forecast/hourly";
 const ALERTS_URL = `https://api.weather.gov/alerts/active?point=${LAT},${LON}`;
@@ -141,7 +141,7 @@ export function formatDayLength(sunrise, sunset) {
 }
 
 export function formatTimeMT(date, { seconds = false } = {}) {
-  if (!date) return "—";
+  if (!date || Number.isNaN(date.getTime())) return "—";
   const opts = {
     timeZone: TZ,
     hour: "numeric",
@@ -151,6 +151,20 @@ export function formatTimeMT(date, { seconds = false } = {}) {
   if (seconds) opts.second = "2-digit";
   const clock = new Intl.DateTimeFormat("en-US", opts).format(date);
   return `${clock} MT`;
+}
+
+export function formatObservedAt(date) {
+  if (!date || Number.isNaN(date.getTime())) return "—";
+  const time = formatTimeMT(date);
+  const obs = denverYmd(date);
+  const now = denverYmd();
+  if (obs.year === now.year && obs.month === now.month && obs.day === now.day) return time;
+  const day = new Intl.DateTimeFormat("en-US", {
+    timeZone: TZ,
+    month: "short",
+    day: "numeric",
+  }).format(date);
+  return `${day}, ${time}`;
 }
 
 export function formatHourLabel(date) {
@@ -257,7 +271,31 @@ export function nextHourly(periods, now = new Date(), count = 24) {
   }));
 }
 
-export function parseObservation(obs) {
+export function stationIdFromFeature(feature, fallback = "") {
+  const href = feature?.properties?.station || "";
+  const m = String(href).match(/\/stations\/([A-Z0-9]+)/i);
+  return m ? m[1].toUpperCase() : fallback;
+}
+
+export function featureHasTemperature(feature) {
+  return toF(feature?.properties?.temperature) != null;
+}
+
+export function pickNewestWithTemperature(features) {
+  let best = null;
+  let bestTime = -Infinity;
+  for (const feature of features || []) {
+    if (!featureHasTemperature(feature)) continue;
+    const t = Date.parse(feature?.properties?.timestamp || "") || 0;
+    if (t >= bestTime) {
+      best = feature;
+      bestTime = t;
+    }
+  }
+  return best;
+}
+
+export function parseObservation(obs, stationId) {
   const p = obs?.properties || {};
   const temp = toF(p.temperature);
   const windChill = toF(p.windChill);
@@ -271,14 +309,51 @@ export function parseObservation(obs) {
   else if (windMph != null) wind = `${Math.round(windMph)} mph${dir ? ` ${dir}` : ""}`;
   else if (dir) wind = dir;
   const humidity = p.relativeHumidity?.value;
+  const timestamp = p.timestamp ? new Date(p.timestamp) : null;
   return {
-    timestamp: p.timestamp ? new Date(p.timestamp) : null,
+    timestamp: timestamp && !Number.isNaN(timestamp.getTime()) ? timestamp : null,
+    station: stationId || stationIdFromFeature(obs, ""),
     temperature: temp,
     feelsLike: feels,
     wind,
     humidity: humidity == null ? null : Math.round(humidity),
     sky: skyFromObservation(p),
   };
+}
+
+export function isUsableObservation(obs) {
+  return obs != null && obs.temperature != null && !Number.isNaN(obs.temperature);
+}
+
+export function obsLatestUrl(station) {
+  return `https://api.weather.gov/stations/${station}/observations/latest`;
+}
+
+export function obsListUrl(station, limit = 6) {
+  return `https://api.weather.gov/stations/${station}/observations?limit=${limit}`;
+}
+
+export async function fetchUsableObservation(stations = OBS_STATIONS) {
+  for (const station of stations) {
+    try {
+      const latest = await fetchJson(obsLatestUrl(station));
+      if (featureHasTemperature(latest)) {
+        return parseObservation(latest, stationIdFromFeature(latest, station));
+      }
+    } catch {
+      // Try the recent list for this station.
+    }
+    try {
+      const list = await fetchJson(obsListUrl(station));
+      const picked = pickNewestWithTemperature(list?.features);
+      if (picked) {
+        return parseObservation(picked, stationIdFromFeature(picked, station));
+      }
+    } catch {
+      // Try the next station.
+    }
+  }
+  return null;
 }
 
 const CLOUD_COVER = {
@@ -375,7 +450,7 @@ export async function fetchJson(url, { tries = 3, timeoutMs = 12000 } = {}) {
 
 export async function loadWeather() {
   const results = await Promise.allSettled([
-    fetchJson(OBS_URL),
+    fetchUsableObservation(),
     fetchJson(FORECAST_URL),
     fetchJson(HOURLY_URL),
     fetchJson(ALERTS_URL),
@@ -386,14 +461,114 @@ export async function loadWeather() {
   results.forEach((r, i) => {
     if (r.status === "rejected") errors.push(`${label[i]} (${r.reason?.message || r.reason})`);
   });
+  const observation = obs.status === "fulfilled" ? obs.value : null;
+  if (!isUsableObservation(observation) && obs.status === "fulfilled") {
+    errors.push("current conditions (no usable temperature)");
+  }
+  const days = forecast.status === "fulfilled" ? groupDailyForecast(forecast.value?.properties?.periods) : [];
+  const hours = hourly.status === "fulfilled" ? nextHourly(hourly.value?.properties?.periods) : [];
+  const alertFeatures = alerts.status === "fulfilled" ? (alerts.value?.features || []) : [];
   return {
-    observation: obs.status === "fulfilled" ? parseObservation(obs.value) : null,
-    days: forecast.status === "fulfilled" ? groupDailyForecast(forecast.value?.properties?.periods) : [],
-    hours: hourly.status === "fulfilled" ? nextHourly(hourly.value?.properties?.periods) : [],
-    alerts: alerts.status === "fulfilled" ? (alerts.value?.features || []) : [],
+    observation,
+    days,
+    hours,
+    alerts: alertFeatures,
+    observationOk: isUsableObservation(observation),
+    daysOk: forecast.status === "fulfilled" && days.length > 0,
+    hoursOk: hourly.status === "fulfilled" && hours.length > 0,
+    alertsOk: alerts.status === "fulfilled",
     errors,
     fetchedAt: new Date(),
   };
+}
+
+export const WEATHER_CACHE_KEY = "westminster-weather:v1";
+
+export function serializeWeatherCache(data) {
+  return JSON.stringify({
+    observation: data?.observation
+      ? {
+          ...data.observation,
+          timestamp: data.observation.timestamp instanceof Date
+            ? data.observation.timestamp.toISOString()
+            : data.observation.timestamp,
+        }
+      : null,
+    days: data?.days || [],
+    hours: (data?.hours || []).map((h) => ({
+      ...h,
+      start: h.start instanceof Date ? h.start.toISOString() : h.start,
+    })),
+  });
+}
+
+export function parseWeatherCache(raw) {
+  const data = JSON.parse(raw);
+  if (data.observation?.timestamp) {
+    const ts = new Date(data.observation.timestamp);
+    data.observation.timestamp = Number.isNaN(ts.getTime()) ? null : ts;
+  }
+  data.days = data.days || [];
+  data.hours = (data.hours || []).map((h) => {
+    if (!h?.start) return h;
+    const start = new Date(h.start);
+    return { ...h, start: Number.isNaN(start.getTime()) ? h.start : start };
+  });
+  return data;
+}
+
+function localStorageOrNull() {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readWeatherCache(storage = localStorageOrNull()) {
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(WEATHER_CACHE_KEY);
+    return raw ? parseWeatherCache(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeWeatherCache(data, storage = localStorageOrNull()) {
+  if (!storage) return;
+  try {
+    storage.setItem(WEATHER_CACHE_KEY, serializeWeatherCache(data));
+  } catch {
+    // Ignore quota or private-mode failures.
+  }
+}
+
+export function mergeWeatherData(fresh, previous = {}) {
+  return {
+    observation: fresh.observationOk ? fresh.observation : previous.observation || fresh.observation,
+    days: fresh.daysOk ? fresh.days : (previous.days?.length ? previous.days : fresh.days),
+    hours: fresh.hoursOk ? fresh.hours : (previous.hours?.length ? previous.hours : fresh.hours),
+    alerts: fresh.alertsOk ? fresh.alerts : (previous.alerts ?? fresh.alerts),
+  };
+}
+
+const lastGood = {
+  observation: null,
+  days: null,
+  hours: null,
+  alerts: null,
+};
+
+function applySection(ok, next, key, render, empty) {
+  if (ok) {
+    lastGood[key] = next;
+    render(next);
+    return true;
+  }
+  if (lastGood[key]) return false;
+  render(empty);
+  return false;
 }
 
 function renderCurrent(obs) {
@@ -416,7 +591,16 @@ function renderCurrent(obs) {
       <div><dt>Sunrise</dt><dd>${escapeHtml(formatTimeMT(sunrise))}</dd></div>
       <div><dt>Sunset</dt><dd>${escapeHtml(formatTimeMT(sunset))}</dd></div>
       <div><dt>Day length</dt><dd>${escapeHtml(formatDayLength(sunrise, sunset))}</dd></div>
-    </dl>`;
+    </dl>
+    <p class="observed">${escapeHtml(formatObservedLine(obs))}</p>`;
+}
+
+function formatObservedLine(obs) {
+  const when = formatObservedAt(obs.timestamp);
+  if (obs.station && when !== "—") return `Observed ${when} at ${obs.station}`;
+  if (obs.station) return `Observed at ${obs.station}`;
+  if (when !== "—") return `Observed ${when}`;
+  return "Observation time unavailable";
 }
 
 function isNightNow(sunrise, sunset, now = new Date()) {
@@ -525,23 +709,59 @@ async function refresh() {
   btn.classList.add("busy");
   try {
     const data = await loadWeather();
-    renderCurrent(data.observation);
-    renderDaily(data.days);
-    renderHourly(data.hours);
-    renderAlerts(data.alerts);
+    const changed = [
+      applySection(data.observationOk, data.observation, "observation", renderCurrent, null),
+      applySection(data.daysOk, data.days, "days", renderDaily, []),
+      applySection(data.hoursOk, data.hours, "hours", renderHourly, []),
+    ];
+    // Successful alert fetches, including an empty list, replace what is shown.
+    // A failed alerts fetch keeps any warnings already on screen.
+    applySection(data.alertsOk, data.alerts, "alerts", renderAlerts, []);
+    if (data.observationOk || data.daysOk || data.hoursOk) {
+      writeWeatherCache(lastGood);
+    }
     renderStatus(data.errors);
     refreshRadar();
-    if (data.errors.length && !data.observation && !data.days.length && !data.hours.length) {
-      updated.textContent = "Update failed";
-    } else {
+    if (data.observationOk || data.daysOk || data.hoursOk || data.alertsOk) {
       updated.textContent = `Updated ${formatTimeMT(data.fetchedAt)}`;
+    } else if (!lastGood.observation && !lastGood.days?.length && !lastGood.hours?.length) {
+      updated.textContent = "Update failed";
+    } else if (!changed.some(Boolean) && data.errors.length) {
+      // Keep the existing "Updated" or saved-conditions label; status already explains the miss.
     }
   } catch (err) {
     renderStatus([err.message || String(err)]);
-    updated.textContent = "Update failed";
+    if (!lastGood.observation && !lastGood.days?.length && !lastGood.hours?.length) {
+      updated.textContent = "Update failed";
+    }
   } finally {
     btn.disabled = false;
     btn.classList.remove("busy");
+  }
+}
+
+function hydrateFromCache() {
+  const cached = readWeatherCache();
+  if (!cached) return;
+  if (isUsableObservation(cached.observation)) {
+    lastGood.observation = cached.observation;
+    renderCurrent(cached.observation);
+  }
+  if (cached.days?.length) {
+    lastGood.days = cached.days;
+    renderDaily(cached.days);
+  }
+  if (cached.hours?.length) {
+    lastGood.hours = cached.hours;
+    renderHourly(cached.hours);
+  }
+  const updated = document.getElementById("updated");
+  if (!updated) return;
+  if (lastGood.observation || lastGood.days?.length || lastGood.hours?.length) {
+    const when = formatObservedAt(cached.observation?.timestamp);
+    updated.textContent = when !== "—"
+      ? `Showing saved conditions from ${when}`
+      : "Showing saved conditions";
   }
 }
 
@@ -549,6 +769,7 @@ function boot() {
   document.getElementById("refresh").addEventListener("click", () => {
     refresh();
   });
+  hydrateFromCache();
   refresh();
   setInterval(refresh, REFRESH_MS);
 }
